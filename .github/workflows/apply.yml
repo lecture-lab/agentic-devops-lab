@@ -10,9 +10,10 @@ on:
 # 워크플로 기본 권한은 모두 none. 각 작업에서 필요한 것만 연다.
 permissions: {}
 
-# main의 apply는 한 번에 하나만. 실행 중인 apply를 끊으면 State 잠금 파일이
-# 남거나 리소스가 반쯤 만들어질 수 있으므로 진행 중인 실행은 취소하지 않는다.
-# 워크플로 단위로 묶었으므로 다음 실행의 plan은 앞 실행의 apply가 끝난 뒤에 계산된다.
+# main 적용은 한 번에 하나씩. 워크플로 단위로 묶어서, 앞 실행이 승인을
+# 기다리는 동안 다음 커밋의 plan이 옛 State로 계산되지 않게 한다.
+# 실행 중인 apply를 끊으면 State가 반쯤 쓰이거나 잠금 파일이 남으므로
+# 진행 중인 실행은 취소하지 않는다.
 concurrency:
   group: terraform-apply-main
   cancel-in-progress: false
@@ -20,19 +21,16 @@ concurrency:
 env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
-  TF_VERSION: 1.17.0
   AWS_REGION: ${{ vars.AWS_REGION }}
-  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
   STATE_BUCKET: ${{ vars.STATE_BUCKET }}
   # bootstrap의 state_key와 같아야 한다 (역할 권한이 이 키로만 열려 있다).
   STATE_KEY: dev/terraform.tfstate
-  # 커밋 해시 폴더. 두 역할 모두 plans/* 에만 Get/Put 권한이 있다.
+  # plan 결과물 위치: plans/<커밋 해시>/
   PLAN_PREFIX: plans/${{ github.sha }}
-  BUNDLE_NAME: build.tar.gz
 
 jobs:
   plan:
-    name: plan (read-only role)
+    name: init / validate / plan (saved)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # environment를 지정하지 않는다. 지정하면 OIDC sub가
@@ -45,6 +43,8 @@ jobs:
       run:
         shell: bash
         working-directory: infra/environments/dev
+    env:
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
     outputs:
       tfplan_sha256: ${{ steps.upload.outputs.tfplan_sha256 }}
       bundle_sha256: ${{ steps.upload.outputs.bundle_sha256 }}
@@ -58,7 +58,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ vars.PLAN_ROLE_NAME }}
-          role-session-name: apply-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          role-session-name: apply-plan-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: ${{ vars.AWS_REGION }}
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
@@ -67,8 +67,11 @@ jobs:
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: ${{ env.TF_VERSION }}
+          terraform_version: 1.17.0
           terraform_wrapper: false
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -diff -no-color
 
       - name: terraform init
         # -lockfile=readonly: 커밋된 .terraform.lock.hcl과 다르면 실패한다.
@@ -85,47 +88,85 @@ jobs:
       - name: terraform plan
         run: terraform plan -no-color -lock-timeout=5m -out=tfplan
 
-      - name: Bundle .build and upload plan
+      - name: Upload tfplan and .build bundle
         id: upload
-        # tfplan과 Lambda zip 묶음(.build)을 plans/<커밋 해시>/ 아래에 올린다.
-        # sha256은 작업 출력으로 남겨 apply 작업이 S3에서 받은 파일과 대조한다
-        # (plans/*는 PR plan 작업도 쓸 수 있으므로 S3 내용만 믿지 않는다).
+        # tfplan에는 RDS 비밀번호 같은 민감한 값이 평문으로 들어 있다.
+        # GitHub 아티팩트로 올리지 않고 State 버킷(SSE-S3)에만 둔다.
+        # sha256은 Job 출력으로 남긴다. 버킷 쪽 파일이 바뀌어도
+        # apply Job이 이 값과 대조해서 알아챈다.
         run: |
           set -euo pipefail
-          test -f tfplan
-          if [ ! -d .build ]; then
-            echo "::error::.build 폴더가 없습니다. plan이 Lambda zip을 만들지 않았습니다."
+          # Lambda zip은 plan 중 archive_file이 .build/에 만든다.
+          # apply 때 aws_lambda_function이 이 파일을 다시 읽는다.
+          if ! compgen -G ".build/*.zip" > /dev/null; then
+            echo "::error::.build/ 아래에 Lambda zip이 없습니다."
             exit 1
           fi
-          tar -czf "${BUNDLE_NAME}" .build
+          tar -czf build.tar.gz .build
           tfplan_sha256=$(sha256sum tfplan | cut -d' ' -f1)
-          bundle_sha256=$(sha256sum "${BUNDLE_NAME}" | cut -d' ' -f1)
+          bundle_sha256=$(sha256sum build.tar.gz | cut -d' ' -f1)
 
           aws s3 cp --no-progress tfplan "s3://${STATE_BUCKET}/${PLAN_PREFIX}/tfplan"
-          aws s3 cp --no-progress "${BUNDLE_NAME}" "s3://${STATE_BUCKET}/${PLAN_PREFIX}/${BUNDLE_NAME}"
+          aws s3 cp --no-progress build.tar.gz "s3://${STATE_BUCKET}/${PLAN_PREFIX}/build.tar.gz"
 
           {
             echo "tfplan_sha256=${tfplan_sha256}"
             echo "bundle_sha256=${bundle_sha256}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Write run summary
+        # 개수와 리소스 주소·동작만 남긴다. plan 본문이나 JSON은 출력하지 않는다.
+        # 주소에 ARN이나 12자리 숫자(계정 번호)가 섞여 있으면 가린다.
+        # sha256·커밋 해시에는 가리기를 적용하지 않는다 (16진수 안에 12자리
+        # 숫자가 우연히 이어질 수 있어 값이 깨진다).
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          TFPLAN_SHA256: ${{ steps.upload.outputs.tfplan_sha256 }}
+          BUNDLE_SHA256: ${{ steps.upload.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          terraform show -json tfplan | jq -r '
+            def clean: gsub("arn:[^\\s\"\\]]*"; "[hidden]") | gsub("[0-9]{12}"; "[hidden]") | gsub("`"; "'\''");
+            def kind($a):
+              if   $a == ["create"] then "추가"
+              elif $a == ["update"] then "변경"
+              elif $a == ["delete"] then "삭제"
+              elif ($a | index("create")) and ($a | index("delete")) then "교체"
+              elif $a == ["forget"] then "State에서 제외"
+              else empty end;
+            [ .resource_changes[]?
+              | { address: (.address | clean), kind: kind(.change.actions) } ] as $rc
+            | def n($k): [ $rc[] | select(.kind == $k) ] | length;
+            "추가 \(n("추가")) · 변경 \(n("변경")) · 삭제 \(n("삭제")) · 교체 \(n("교체"))"
+              + (if n("State에서 제외") > 0 then " · State에서 제외 \(n("State에서 제외"))" else "" end),
+            "",
+            if ($rc | length) == 0 then "바뀌는 리소스가 없습니다."
+            else ($rc[] | "- `\(.address)` — \(.kind)") end
+          ' > plan-summary.md
           {
-            echo "### Terraform plan (main @ \`${GITHUB_SHA::12}\`)"
+            echo "### Terraform plan (apply 대기)"
             echo ""
-            echo "- tfplan sha256: \`${tfplan_sha256}\`"
-            echo "- ${BUNDLE_NAME} sha256: \`${bundle_sha256}\`"
+            echo "- 커밋: \`${COMMIT_SHA}\`"
+            echo "- 브랜치: \`${BRANCH}\`"
             echo ""
-            echo '```'
-            terraform show -no-color tfplan | grep -E '^Plan:|^No changes\.' || true
-            echo '```'
+            cat plan-summary.md
+            echo ""
+            echo "#### 저장된 파일 sha256"
+            echo ""
+            echo "- tfplan: \`${TFPLAN_SHA256}\`"
+            echo "- build.tar.gz: \`${BUNDLE_SHA256}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   apply:
-    name: apply (environment apply)
+    name: apply saved plan
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # 이 environment의 보호 규칙(필수 검토자)이 승인 게이트다.
-    # OIDC sub가 repo:<저장소>:environment:apply가 되어 apply 역할 신뢰 정책과 맞는다.
+    # 승인 대기는 timeout에 들어가지 않는다. 자격 증명(3600초)이
+    # 끝나기 전에 Job이 끝나도록 그보다 짧게 잡는다.
+    timeout-minutes: 50
+    # 이 environment에 Required reviewers를 걸어 두면 여기서 승인을 기다린다.
+    # OIDC sub는 repo:<저장소>:environment:apply가 되어 apply 역할 신뢰 정책과 맞는다.
     environment: apply
     permissions:
       contents: read # 코드 체크아웃
@@ -134,41 +175,30 @@ jobs:
       run:
         shell: bash
         working-directory: infra/environments/dev
+    # 변수 값은 tfplan에 들어 있으므로 TF_VAR_*는 넣지 않는다.
     env:
       TFPLAN_SHA256: ${{ needs.plan.outputs.tfplan_sha256 }}
       BUNDLE_SHA256: ${{ needs.plan.outputs.bundle_sha256 }}
     steps:
       - name: Checkout
-        # 기본값으로 plan 작업과 같은 커밋(github.sha)을 받는다.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Check expected hashes
-        run: |
-          set -euo pipefail
-          for v in TFPLAN_SHA256 BUNDLE_SHA256; do
-            if ! [[ "${!v}" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "::error::plan 작업 출력 ${v} 값이 올바른 sha256이 아닙니다."
-              exit 1
-            fi
-          done
 
       - name: Configure AWS credentials (OIDC, apply role)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ vars.APPLY_ROLE_NAME }}
-          role-session-name: apply-${{ github.run_id }}-${{ github.run_attempt }}
+          role-session-name: apply-${{ github.run_id }}
           role-duration-seconds: 3600
           aws-region: ${{ vars.AWS_REGION }}
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
 
       - name: Setup Terraform
-        # 저장된 plan은 만든 것과 같은 Terraform 버전에서만 적용할 수 있다.
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: ${{ env.TF_VERSION }}
+          terraform_version: 1.17.0
           terraform_wrapper: false
 
       - name: terraform init
@@ -182,24 +212,38 @@ jobs:
       - name: Download and verify tfplan
         run: |
           set -euo pipefail
-          rm -f tfplan
+          # 출력이 비었거나 형식이 다르면 대조를 건너뛰지 않고 멈춘다.
+          for v in TFPLAN_SHA256 BUNDLE_SHA256; do
+            if [[ ! "${!v}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::plan Job 출력 ${v}가 sha256 형식이 아닙니다."
+              exit 1
+            fi
+          done
           aws s3 cp --no-progress "s3://${STATE_BUCKET}/${PLAN_PREFIX}/tfplan" tfplan
-          echo "${TFPLAN_SHA256}  tfplan" | sha256sum -c -
+          echo "${TFPLAN_SHA256}  tfplan" | sha256sum --check --strict -
 
       - name: Download, verify and extract .build bundle
         run: |
           set -euo pipefail
-          if [ -e .build ]; then
-            echo "::error::.build가 이미 있습니다. plan 작업이 만든 묶음만 사용해야 합니다."
+          aws s3 cp --no-progress "s3://${STATE_BUCKET}/${PLAN_PREFIX}/build.tar.gz" build.tar.gz
+          echo "${BUNDLE_SHA256}  build.tar.gz" | sha256sum --check --strict -
+          # 묶음 안의 항목은 .build/ 아래 일반 파일과 디렉터리만 허용한다.
+          if tar -tzf build.tar.gz | grep -Ev '^\.build(/[^/]+)*/?$' | grep -q .; then
+            echo "::error::build.tar.gz에 .build/ 밖의 경로가 있습니다."
             exit 1
           fi
-          aws s3 cp --no-progress "s3://${STATE_BUCKET}/${PLAN_PREFIX}/${BUNDLE_NAME}" "${BUNDLE_NAME}"
-          echo "${BUNDLE_SHA256}  ${BUNDLE_NAME}" | sha256sum -c -
-          tar -xzf "${BUNDLE_NAME}" --no-same-owner
+          if tar -tzf build.tar.gz | grep -Eq '(^|/)\.\.(/|$)'; then
+            echo "::error::build.tar.gz에 '..' 경로가 있습니다."
+            exit 1
+          fi
+          if tar -tvzf build.tar.gz | grep -Ev '^[-d]' | grep -q .; then
+            echo "::error::build.tar.gz에 일반 파일·디렉터리가 아닌 항목이 있습니다."
+            exit 1
+          fi
+          tar -xzf build.tar.gz --no-same-owner
           ls -l .build
 
       - name: terraform apply (saved plan)
-        # 저장된 plan 파일만 적용한다. plan을 다시 계산하지 않으며 -auto-approve를 쓰지 않는다.
-        # (승인은 environment apply의 보호 규칙에서 받는다.)
-        # 다른 실행이 그 사이 State를 바꿨다면 Terraform이 "stale plan"으로 거부한다.
+        # 저장된 plan 파일을 적용하므로 확인 질문이 없다. -auto-approve를 쓰지 않는다.
+        # State가 plan 뒤에 바뀌었으면 Terraform이 "Saved plan is stale"로 멈춘다.
         run: terraform apply -no-color -input=false -lock-timeout=5m tfplan
